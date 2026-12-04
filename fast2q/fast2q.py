@@ -6,8 +6,9 @@ import time
 from pathlib import Path
 
 from .config import initializer, input_parser
-from .fastq_io import WORKER_CONTEXT, finish_progress_bar, reads_counter, run_progress_bar
+from .fastq_io import finish_progress_bar, reads_counter, run_progress_bar, _worker_pool
 # Documented library API (see README): `from fast2q.fast2q import seq2bin, border_finder, sequence_tinder`
+# Other programs import them from here: keep the path and behaviour
 from .fastq_io import sequence_tinder  # noqa: F401
 from .sequence import border_finder, seq2bin  # noqa: F401
 from .inputs import Features, extraction_positions, features_loader, path_parser, warn_unmatchable_guides
@@ -106,8 +107,7 @@ def aligner_mp_dispenser(features, param):
 
     sizes = {file: os.path.getsize(file) for file in files}
     tasks = list(reversed(list(enumerate(files))))  # files are sorted smallest first: largest first
-    with WORKER_CONTEXT.Pool(processes=min(param["cpu"], len(files)), initializer=_init_file_worker,
-                             initargs=(features, param)) as pool:
+    with _worker_pool(min(param["cpu"], len(files)), _init_file_worker, (features, param)) as pool:
         pbar = run_progress_bar(sum(sizes.values()), f"0/{len(files)} files", param['Progress bar'])
         for done, raw in enumerate(pool.imap_unordered(_align_file, tasks), start=1):  # re-raises worker errors
             pbar.update(sizes[raw])

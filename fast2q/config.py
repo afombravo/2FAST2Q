@@ -13,7 +13,7 @@ from .inputs import path_finder
 from .reporting import colourful_errors
 from .sequence import seq2bin
 
-version = "3.0.0"
+version = "3.0.1"
 
 
 def phred_failing_characters(threshold):

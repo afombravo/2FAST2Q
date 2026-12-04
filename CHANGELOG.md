@@ -1,5 +1,17 @@
 # Changelog
 
+## 3.0.1
+
+### Faster
+- Runs with `--upstream`/`--downstream` are 20–40% shorter, most of all when the delimiters allow no mismatches (10M reads: 28 s → 18 s in count mode), with identical results.
+- Workers start in parallel instead of one after another: runs on several files or with several CPUs are about 1–3 s shorter (16 files, 19M reads at fixed positions: 17.1 s → 15.2 s).
+- The reads-per-feature figure is drawn much faster for libraries with many features (the same figure).
+
+### For library users
+- `seq2bin`, `border_finder` and `sequence_tinder` (from `fast2q.fast2q`) are documented in the README with their arguments, including the eight keys of the `sequence_tinder` dictionary. With `fast2q.count`, they are kept stable within a major version.
+- `binary_subtract` was removed in 3.0.0 and is not coming back.
+- `seq2bin` is strict by default: characters other than A, C, G, T and N (either case) raise `ValueError`. Pass `strict=False` for reads, where every other character (including `\r` and `.`) is encoded as N and counts as a mismatch.
+
 ## 3.0.0
 
 ### Faster

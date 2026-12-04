@@ -148,7 +148,7 @@ def test_default_is_exact_matching(run_folder):
 def test_package_exports_version_and_legacy_api():
     from fast2q.fast2q import border_finder, seq2bin, sequence_tinder  # noqa: F401  (documented legacy API)
 
-    assert fast2q.__version__ == "3.0.0"
+    assert fast2q.__version__ == fast2q.config.version
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         assert fast2q.Settings().to_param()["Running Mode"] == "C"

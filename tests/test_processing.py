@@ -1,5 +1,6 @@
 import csv
 import gzip
+import os
 import pytest
 
 from fast2q.fastq_io import reads_counter
@@ -1009,3 +1010,38 @@ def test_numba_kernels_work_without_a_writable_cache(monkeypatch):
         return (a != b).sum()
 
     assert count_mismatches(seq2bin("ACGT"), seq2bin("ACGA")) == 1
+
+
+# --- Worker pools (fastq_io._worker_pool) ---
+
+_received = {}
+
+
+def _remember(value):
+    _received["value"] = value
+
+
+def _received_value(_):
+    return os.getpid(), _received.get("value")
+
+
+def _die(_):
+    os._exit(1)
+
+
+def test_worker_pool_passes_the_initializer_arguments():
+    from fast2q.fastq_io import _worker_pool
+
+    with _worker_pool(2, _remember, ({"guides": list(range(100_000))},)) as pool:
+        assert all(value["guides"][-1] == 99_999 for _, value in pool.map(_received_value, range(4)))
+
+
+def test_worker_started_to_replace_a_dead_one_gets_the_initializer_arguments():
+    """A worker that dies is replaced by the pool; the new worker has to be set up like the first."""
+    from fast2q.fastq_io import _worker_pool
+
+    with _worker_pool(1, _remember, ("settings",)) as pool:
+        first_worker, _ = pool.apply_async(_received_value, (None,)).get(timeout=60)
+        pool.apply_async(_die, (None,))  # its result never arrives: not waited for
+        new_worker, value = pool.apply_async(_received_value, (None,)).get(timeout=60)
+        assert new_worker != first_worker and value == "settings"

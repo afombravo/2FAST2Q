@@ -16,6 +16,8 @@ for _code, _bases in enumerate(("Aa", "Cc", "Gg", "Tt", "Nn")):
         _BASE_LOOKUP[ord(_base)] = _code
 # Reads are encoded leniently: any unexpected character behaves like N (a mismatch).
 _READ_LOOKUP = np.where(_BASE_LOOKUP == _INVALID_CODE, N_CODE, _BASE_LOOKUP).astype(np.uint8)
+# The same rule as a bytes.translate table (C speed, one pass over the read): byte -> base code
+_READ_CODES = bytes(_READ_LOOKUP.tolist())
 
 
 def cached_njit(func):
@@ -61,7 +63,8 @@ def seq2bin(sequence, strict=True):
         raise TypeError("sequence must be a string or bytes")
 
     if not strict:
-        return _READ_LOOKUP[np.frombuffer(raw, dtype=np.uint8)]
+        # bytearray: the array stays writable
+        return np.frombuffer(bytearray(raw.translate(_READ_CODES)), dtype=np.uint8)
     codes = _BASE_LOOKUP[np.frombuffer(raw, dtype=np.uint8)]
     if codes.size and codes.max() == _INVALID_CODE:
         invalid_index = int(np.argmax(codes == _INVALID_CODE))

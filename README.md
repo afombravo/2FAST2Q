@@ -444,16 +444,26 @@ Takes the same position, delimiter and quality options as `count`, and applies t
 
 ### Low-level helpers
 
-`seq2bin`, `border_finder` and `sequence_tinder` remain available from `fast2q.fast2q`:
+`seq2bin`, `border_finder` and `sequence_tinder` remain available from `fast2q.fast2q`, for programs that search reads themselves:
 
 ```python
-from fast2q.fast2q import border_finder, seq2bin
+from fast2q.fast2q import border_finder, seq2bin, sequence_tinder
 
 start = border_finder(seq2bin("GATTACA"), seq2bin("TACTGATTACAGCAC"), mismatch=1)
 print(start)  # 4: GATTACA starts at index 4 of the read
+
+read = b"TTCGCTAACGTACGTGGATCCAA"
+flanks = {"upstream": "CGCTA", "downstream": "GGATC",
+          "upstream_bin": [seq2bin("CGCTA")], "downstream_bin": [seq2bin("GGATC")],
+          "miss_search_up": 0, "miss_search_down": 0,
+          "quality_set_up": set("!\"#"), "quality_set_down": set()}
+start, end = sequence_tinder(seq2bin(read, strict=False), b"I" * len(read), flanks)
+print(read[start:end])  # b'ACGTACGT': the bases between the two flanks
 ```
 
-`seq2bin` returns a `uint8` NumPy array with one code per base (A=0, C=1, G=2, T=3, N=4). N is always counted as a mismatch; unsupported characters raise `ValueError` (pass `strict=False` to encode them as N instead).
+- `seq2bin(sequence, strict=True)` takes a `str` or `bytes` and returns a `uint8` NumPy array with one code per base (A=0, C=1, G=2, T=3, N=4; lowercase is accepted). N is always counted as a mismatch. Unsupported characters raise `ValueError`; with `strict=False` (meant for reads) every other character is encoded as N instead, so it never raises.
+- `border_finder(seq, read, mismatch, start_place=0)` takes two `seq2bin` arrays and returns the first index (an `int`) from `start_place` where `seq` matches the read with at most `mismatch` mismatches, or `None`.
+- `sequence_tinder(read_bin, qual, param, i=0)` returns `(start, end)` of the bases between an upstream and a downstream flank, or `(None, None)` when a flank is not found or one of its bases has a quality character in its failing set. The first upstream match is used, and the downstream flank is searched after it; flanks side by side give `start == end`. `read_bin` comes from `seq2bin`, `qual` is the read's quality string as `bytes`, and `param` is a dictionary with exactly the eight keys above: `upstream` and `downstream` (the flank sequences), `upstream_bin` and `downstream_bin` (lists holding their `seq2bin` arrays), `miss_search_up` and `miss_search_down` (mismatches allowed in each flank) and `quality_set_up` and `quality_set_down` (the quality characters that fail, e.g. `set("!\"#")` for Phred below 3, or an empty set). Both flanks are expected. The dictionary is not modified.
 
 ## Citation and license
 

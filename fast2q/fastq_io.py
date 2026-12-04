@@ -1,10 +1,14 @@
 """FASTQ input, decompression, parsing, and per-file read processing."""
 import multiprocessing as mp
 import os
+import pickle
+import tempfile
 import zlib
 from collections import deque
+from contextlib import contextmanager
 from gzip import BadGzipFile
 
+import numpy as np
 import psutil
 from tqdm import tqdm
 from isal import igzip, isal_zlib
@@ -13,7 +17,7 @@ from .matching import _component_read_length, binary_converter, find_guide
 from .inputs import Features
 from .errors import Fast2QError
 from .reporting import colourful_errors, set_quiet
-from .sequence import border_finder, seq2bin
+from .sequence import _READ_CODES, N_CODE, border_finder, seq2bin
 
 SPLIT_BLOCK_BYTES = 8 * 1024 * 1024
 SPLIT_READ_BYTES = 128 * 1024
@@ -25,12 +29,42 @@ _split_worker = {}                       # per-process state of file-split worke
 # version) and never forks a process that has threads running.
 WORKER_CONTEXT = mp.get_context("spawn")
 
+
+@contextmanager
+def _worker_pool(processes, initializer, initargs):
+    """
+    A WORKER_CONTEXT pool whose initializer reads `initargs` from a temporary file.
+
+    Given as Pool initargs, a payload larger than the pipe buffer (the guides and run
+    parameters) makes each new process start only once the previous one has read it, i.e.
+    after its Python start-up and imports: ~0.5 s per worker, one after the other. Written
+    to a file, it is pickled once and every worker starts at the same time; a worker that
+    the pool starts later (to replace one that died) reads the same file.
+    """
+    with tempfile.NamedTemporaryFile(prefix="2fast2q_", suffix=".pickle", delete=False) as handle:
+        pickle.dump(initargs, handle, protocol=pickle.HIGHEST_PROTOCOL)
+    try:
+        with WORKER_CONTEXT.Pool(processes=processes, initializer=_receive_initargs,
+                                 initargs=(handle.name, initializer)) as pool:
+            yield pool
+    finally:
+        os.remove(handle.name)
+
+
+def _receive_initargs(path, initializer):
+    """Pool initializer of `_worker_pool`: the arguments, read from its temporary file."""
+    with open(path, "rb") as handle:
+        initializer(*pickle.load(handle))
+
+
 # What reading a truncated or corrupted .gz file raises (isal errors are not zlib errors)
 CORRUPT_GZIP_ERRORS = (EOFError, BadGzipFile, zlib.error, isal_zlib.error)
 
 
 def _delimiter_quality_ok(qual, position, delimiter, failing_characters):
     """True when no base of the delimiter found at `position` has a failing quality."""
+    if not failing_characters:  # no Phred filter on the delimiter
+        return True
     window = str(qual[position:position + delimiter.size], "latin-1")  # never fails on odd bytes
     return failing_characters.isdisjoint(window)
 
@@ -40,7 +74,18 @@ NOT_FOUND = "not found"        # a delimiter is missing from the read
 LOW_QUALITY = "low quality"    # the delimiter was found, but a base of it failed the Phred filter
 
 
-def locate_feature(read_bin, qual, param, i=0):
+def _delimiter_search(codes, mismatches, failing_characters):
+    """
+    How one delimiter is searched, prepared once per run: (codes, exact, mismatches,
+    failing quality bytes). `exact` is the delimiter's codes as bytes when it is found
+    with bytes.find in the read's codes (no mismatches allowed and no N, which never
+    matches; the same answer as border_finder), otherwise None (border_finder).
+    """
+    exact = codes.tobytes() if mismatches == 0 and N_CODE not in codes else None
+    return codes, exact, mismatches, "".join(failing_characters).encode("latin-1")
+
+
+def locate_feature(read_bin, qual, param, i=0, codes=None):
     """
     Locate feature i of a read using its upstream and/or downstream delimiters.
 
@@ -49,16 +94,18 @@ def locate_feature(read_bin, qual, param, i=0):
 
     Parameters
     ----------
-    read_bin : numpy.ndarray
-        Read encoded with `seq2bin`.
+    read_bin : numpy.ndarray or None
+        Read encoded with `seq2bin` (may be None when `codes` is given and every
+        delimiter is searched for an exact match).
     qual : bytes
         The read's quality string.
     param : dict
-        Delimiter codes (upstream_bin / downstream_bin), their allowed mismatches
-        (miss_search_up / miss_search_down) and failing quality characters
-        (quality_set_up / quality_set_down).
+        Run parameters prepared by `prepare_extraction` (delimiter_searches), or a
+        dictionary with the eight keys of `sequence_tinder`.
     i : int, optional
         Which delimiter pair to use (default 0).
+    codes : bytes, optional
+        The read's base codes as bytes (`seq2bin(read, strict=False).tobytes()`).
 
     Returns
     -------
@@ -66,6 +113,51 @@ def locate_feature(read_bin, qual, param, i=0):
         (start, end, None) for the feature's position in the read, or
         (None, None, NOT_FOUND / LOW_QUALITY) when there is no usable delimiter.
     """
+    searches = param.get('delimiter_searches')
+    if searches is None:
+        return _locate_with_keys(read_bin, qual, param, i)
+    upstream, downstream, length = searches[i]
+    if codes is None:
+        codes = read_bin.tobytes()
+
+    if upstream is not None:
+        delimiter, exact, mismatches, failing = upstream
+        if exact is not None:
+            found = codes.find(exact)
+            if found < 0:
+                return None, None, NOT_FOUND
+        else:
+            found = border_finder(delimiter, read_bin, mismatches)
+            if found is None:
+                return None, None, NOT_FOUND
+        if failing:  # bytes.translate deletes the failing quality bytes
+            window = qual[found:found + delimiter.size]
+            if len(window.translate(None, failing)) != len(window):
+                return None, None, LOW_QUALITY
+        start = place = found + delimiter.size
+        if downstream is None:
+            return start, start + length, None
+    else:
+        start, place = None, length  # downstream delimiter only (see _locate_with_keys)
+
+    delimiter, exact, mismatches, failing = downstream
+    if exact is not None and place >= 0:
+        end = codes.find(exact, place)
+        if end < 0:
+            return None, None, NOT_FOUND
+    else:
+        end = border_finder(delimiter, read_bin, mismatches, place)
+        if end is None:
+            return None, None, NOT_FOUND
+    if failing:
+        window = qual[end:end + delimiter.size]
+        if len(window.translate(None, failing)) != len(window):
+            return None, None, LOW_QUALITY
+    return (end - length if start is None else start), end, None
+
+
+def _locate_with_keys(read_bin, qual, param, i):
+    """`locate_feature` for a dictionary built by hand with the eight keys of `sequence_tinder`."""
     upstream = param['upstream_bin'][i] if param['upstream'] is not None else None
     downstream = param['downstream_bin'][i] if param['downstream'] is not None else None
 
@@ -94,10 +186,40 @@ def locate_feature(read_bin, qual, param, i=0):
 
 def sequence_tinder(read_bin, qual, param, i=0):
     """
-    (start, end) of feature i in a read, or (None, None) when a delimiter is not
-    found or fails the quality filter. See `locate_feature`, which also says why.
+    Find the bases between an upstream and a downstream delimiter (flank) in a read.
+
+    Other programs call it with a `param` built by hand: keep the signature,
+    the eight keys and the results stable within a major version.
+
+    Parameters
+    ----------
+    read_bin : numpy.ndarray
+        The read encoded with `seq2bin` (strict or not).
+    qual : bytes
+        The read's quality string.
+    param : dict
+        upstream, downstream : str
+            The flank sequences. Both are expected.
+        upstream_bin, downstream_bin : list of numpy.ndarray
+            The flanks encoded with `seq2bin`; item `i` is used.
+        miss_search_up, miss_search_down : int
+            Mismatches allowed in each flank (N always counts as one).
+        quality_set_up, quality_set_down : set of str
+            Quality characters that fail; a flank with such a base is rejected.
+            An empty set turns the filter off.
+        These eight keys are all that is needed; the dictionary is not modified.
+    i : int, optional
+        Which flank pair to use when the lists hold several (default 0).
+
+    Returns
+    -------
+    tuple
+        (start, end): the bases between the flanks are read[start:end]. The first
+        upstream match is used and the downstream flank is searched after it, so
+        flanks side by side give start == end. (None, None) when a flank is not
+        found or fails the quality filter.
     """
-    start, end, _ = locate_feature(read_bin, qual, param, i)
+    start, end, _ = _locate_with_keys(read_bin, qual, param, i)
     return start, end
 
 
@@ -159,8 +281,12 @@ def fastq_parser(current, features, reads_stats, fixed_start, param, raw, binary
     counter_mode = param['Running Mode'] == 'C'
     if counter_mode and binary_features is None:
         binary_features = binary_converter(features, max_mismatch=param['miss'])
-    low_quality = bytes(sorted(ord(char) for char in param['quality_set']))
+    low_quality = "".join(param['quality_set']).encode("latin-1")  # bytes.translate deletes these
     fixed_windows = list(zip(param['start_positioning'], param['end_positioning'])) if fixed_start else None
+    # The read's codes as a NumPy array are only needed by delimiters searched with mismatches.
+    need_array = not fixed_start and any(search is not None and search[1] is None
+                                         for upstream, downstream, _ in param['delimiter_searches']
+                                         for search in (upstream, downstream))
     iterations = range(param['search_iterations'])
     required_parts = param['search_iterations']
     standalone_fallback = counter_mode and required_parts > 1 and any(":" not in key for key in features)
@@ -192,10 +318,11 @@ def fastq_parser(current, features, reads_stats, fixed_start, param, raw, binary
             if fixed_start:
                 windows = fixed_windows
             else:
-                read_bin = seq2bin(sequence, strict=False)
+                codes = sequence.translate(_READ_CODES)  # as seq2bin(sequence, strict=False)
+                read_bin = np.frombuffer(codes, dtype=np.uint8) if need_array else None
                 windows = []
                 for i in iterations:
-                    start, end, problem = locate_feature(read_bin, quality, param, i)
+                    start, end, problem = locate_feature(read_bin, quality, param, i, codes)
                     if problem is None:
                         windows.append((start, end))
                     elif problem is NOT_FOUND:
@@ -381,8 +508,7 @@ def single_file_reads_binner(i, current, features, reads_stats, fixed_start, par
 
     workers = split_worker_count(param["cpu"])
     pending = deque()
-    with WORKER_CONTEXT.Pool(processes=workers, initializer=_init_split_worker,
-                             initargs=(features, param, fixed_start, reads_stats)) as pool:
+    with _worker_pool(workers, _init_split_worker, (features, param, fixed_start, reads_stats)) as pool:
         try:
             for block in _fastq_blocks(current):
                 pending.append(pool.apply_async(_process_split_block, (block,)))
@@ -401,8 +527,9 @@ def prepare_extraction(param):
     """
     Store in `param` where features are taken from in each read: the fixed
     windows (start_positioning / end_positioning) or the encoded delimiters
-    (upstream_bin / downstream_bin), and the number of features per read
-    (search_iterations). Returns True for fixed positions.
+    (upstream_bin / downstream_bin) and how each is searched (delimiter_searches),
+    and the number of features per read (search_iterations). Returns True for
+    fixed positions.
     """
     if param['upstream'] is None and param['downstream'] is None:
         param['start_positioning'] = [int(n) for n in param['start'].split(",")]
@@ -413,15 +540,25 @@ def prepare_extraction(param):
         param['search_iterations'] = len(param['start_positioning'])
         return True
 
-    pairs = {}
-    for key in ("upstream", "downstream"):
+    pairs, searches = {}, {}
+    for key, mismatches, failing in (("upstream", "miss_search_up", "quality_set_up"),
+                                     ("downstream", "miss_search_down", "quality_set_down")):
         if param[key] is not None:
             param[f"{key}_bin"] = [seq2bin(sequence.upper()) for sequence in param[key].split(",")]
+            searches[key] = [_delimiter_search(codes, int(param[mismatches]), param[failing])
+                             for codes in param[f"{key}_bin"]]
             pairs[key] = len(param[f"{key}_bin"])
     if len(set(pairs.values())) > 1:
         raise Fast2QError("Up and Downstream sequences must be submitted in concurrent pairs, separated by ','. "
                           f"You submitted {pairs['downstream']} downstream sequences and {pairs['upstream']} upstream sequences.")
     param['search_iterations'] = max(pairs.values())
+    # Per feature: (upstream search, downstream search, feature length when one delimiter is missing)
+    param['delimiter_searches'] = [
+        (searches["upstream"][i] if "upstream" in searches else None,
+         searches["downstream"][i] if "downstream" in searches else None,
+         _component_read_length(param, i) if len(searches) == 1 else None)
+        for i in range(param['search_iterations'])
+    ]
     return False
 
 

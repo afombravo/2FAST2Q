@@ -153,6 +153,18 @@ def read_summary(plt, samples, path):
     plt.close(fig)
 
 
+def _distinct_values_kde(values, coords):
+    """
+    The Gaussian KDE of matplotlib's violinplot (mlab.GaussianKDE, Scott's factor), summed
+    over the distinct values with their counts instead of over every value: the same curve,
+    but a library with a million features has only a few thousand distinct read counts.
+    """
+    distinct, weights = np.unique(values, return_counts=True)
+    variance = np.cov(values, rowvar=1, bias=False) * np.power(values.size, -1. / 5) ** 2
+    density = [np.sum(weights * np.exp(-((distinct - coord) ** 2) / variance / 2.0)) for coord in coords]
+    return np.array(density) / (np.sqrt(2 * np.pi * variance) * values.size)
+
+
 def feature_distribution(plt, names, counts, path):
     """Reads per feature for every sample, on a log axis, with the median depth."""
     n = len(names)
@@ -161,10 +173,12 @@ def feature_distribution(plt, names, counts, path):
     drawable = [i for i, values in enumerate(positive) if values.size > 1 and np.ptp(values) > 0]
     if drawable:
         import matplotlib
+        from matplotlib import cbook
         version = tuple(int(part) for part in matplotlib.__version__.split(".")[:2])
         horizontal = {"orientation": "horizontal"} if version >= (3, 10) else {"vert": False}
-        parts = ax.violinplot([positive[i] for i in drawable], positions=drawable, widths=0.8,
-                              showextrema=False, points=120, **horizontal)
+        # ax.violinplot, with its density estimate computed over distinct values
+        stats = cbook.violin_stats([positive[i] for i in drawable], _distinct_values_kde, points=120)
+        parts = ax.violin(stats, positions=drawable, widths=0.8, showextrema=False, **horizontal)
         for body in parts["bodies"]:
             body.set_facecolor(SERIES)
             body.set_alpha(0.22)
