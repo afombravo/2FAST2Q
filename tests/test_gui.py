@@ -1,5 +1,4 @@
 """The graphical-interface path, with the window replaced by the values a user would enter."""
-import filecmp
 from importlib.resources import files
 from pathlib import Path
 
@@ -7,6 +6,11 @@ import pytest
 
 from fast2q import config, fast2q
 from fast2q.errors import Fast2QError
+
+
+def same_csv(output, expected):
+    """Same CSV content; line endings may differ (git can check out tests/compiled.csv with LF or CRLF)."""
+    return Path(output).read_text().splitlines() == Path(expected).read_text().splitlines()
 
 
 def gui_answers(tmp_path, **overrides):
@@ -41,7 +45,7 @@ def test_gui_counter_run_matches_the_command_line_result(tmp_path, monkeypatch):
     output = run_gui(monkeypatch, gui_answers(tmp_path))
 
     expected = Path(__file__).with_name("compiled.csv")   # the result of `2fast2q -c -t`
-    assert filecmp.cmp(output / "compiled.csv", expected, shallow=False)
+    assert same_csv(output / "compiled.csv", expected)
 
 
 def test_gui_extract_mode_needs_no_guide_file(tmp_path, monkeypatch):

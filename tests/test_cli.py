@@ -1,8 +1,12 @@
 import os
-import filecmp
 import subprocess
 import sys
 from pathlib import Path
+
+
+def same_csv(output, expected):
+    """Same CSV content; line endings may differ (git can check out tests/compiled.csv with LF or CRLF)."""
+    return Path(output).read_text().splitlines() == Path(expected).read_text().splitlines()
 
 
 def test_2fast2q_cli_creates_expected_output(tmp_path):
@@ -46,7 +50,7 @@ def test_2fast2q_cli_creates_expected_output(tmp_path):
     assert output_file.exists(), f"compiled.csv not found in output folder {output_dir}"
 
     expected_file = Path(__file__).with_name("compiled.csv")
-    assert filecmp.cmp(output_file, expected_file, shallow=False), "Output file does not match expected result"
+    assert same_csv(output_file, expected_file), "Output file does not match expected result"
 
 
 def run_cli(args, cwd, output_encoding="utf-8"):
@@ -107,7 +111,7 @@ def test_options_of_version_2_still_work(tmp_path):
     assert result.returncode == 0, result.stderr
     assert "--s -> --input" in result.stdout and "--g -> --features" in result.stdout
     output = next(path for path in tmp_path.iterdir() if path.is_dir())
-    assert filecmp.cmp(output / "compiled.csv", Path(__file__).with_name("compiled.csv"), shallow=False)
+    assert same_csv(output / "compiled.csv", Path(__file__).with_name("compiled.csv"))
 
 
 def test_legacy_option_translation():
@@ -147,7 +151,7 @@ def test_self_test_writes_to_the_output_folder_even_with_glob_characters(tmp_pat
 
     assert result.returncode == 0, result.stderr
     (run,) = output.iterdir()
-    assert filecmp.cmp(run / "compiled.csv", Path(__file__).with_name("compiled.csv"), shallow=False)
+    assert same_csv(run / "compiled.csv", Path(__file__).with_name("compiled.csv"))
     assert not list(run.glob("*_reads.csv"))   # intermediate files were found and removed
 
 
