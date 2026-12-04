@@ -3,8 +3,7 @@
 [![Actively Maintained](https://img.shields.io/badge/Maintenance%20Level-Actively%20Maintained-green.svg)](https://gist.github.com/cheerfulstoic/d107229326a01ff0f333a1d3476e068d)
 [![Run with Conda](https://img.shields.io/badge/run%20with-conda-3EB049?labelColor=000000&logo=anaconda)](https://docs.conda.io/en/latest/)
 ![PyPI](https://img.shields.io/pypi/v/fast2q.svg)
-![Docker Image Version (latest by date)](https://img.shields.io/docker/v/afombravo/2fast2q/latest)
-![Docker Pulls](https://img.shields.io/docker/pulls/afombravo/2fast2q)
+[![Docker Pulls](https://img.shields.io/docker/pulls/afombravo/2fast2q)](https://hub.docker.com/r/afombravo/2fast2q)
 [![Tests](https://github.com/afombravo/2FAST2Q/actions/workflows/test.yml/badge.svg)](https://github.com/afombravo/2FAST2Q/actions/workflows/test.yml)
 
 </div>
