@@ -1,0 +1,9 @@
+fast2q.egg-info
+dist
+build
+__pycache__/
+*.pyc
+*.nbi
+*.nbc
+.pytest_cache/
+*.gif

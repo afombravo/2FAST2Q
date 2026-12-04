@@ -1,0 +1,13 @@
+.git
+.github
+.vscode
+.pytest_cache
+build
+dist
+*.egg-info
+**/__pycache__
+**/*.pyc
+**/*.nbi
+**/*.nbc
+*.gif
+2FAST2Q_output_*

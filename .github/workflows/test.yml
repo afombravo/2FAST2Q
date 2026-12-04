@@ -1,61 +1,201 @@
-name: Run 2FAST2Q Unit Tests & Publish
+name: Tests & Publish
+
+# Every push and pull request runs the tests.
+# A push to main whose tests all pass, with a new version in fast2q/config.py, then publishes, in order:
+#   1. PyPI;
+#   2. the GitHub release vX.Y.Z (notes taken from that version's section of CHANGELOG.md);
+#   3. the Docker images X.Y.Z and latest (ghcr.io, and Docker Hub once DOCKER_USERNAME/DOCKER_PASSWORD
+#      are set). A step that fails stops the ones after it, so Docker never gets ahead of PyPI.
+# Pushes to main without a new version publish nothing.
+# Pull requests also check that the package and the Docker image build, without publishing.
 
 on:
   push:
   pull_request:
-  release:
-    types: [created]
 
 jobs:
   test:
-    name: Run unit tests
-    runs-on: ubuntu-latest
+    name: Tests (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
 
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v3
+      uses: actions/checkout@v4
 
     - name: Set up Python
-      uses: actions/setup-python@v4
+      uses: actions/setup-python@v5
       with:
-        python-version: '3.10'
+        python-version: ${{ matrix.python-version }}
 
     - name: Install the fast2q package
       run: |
         python -m pip install --upgrade pip
-        pip install .
-        pip install pytest
+        python -m pip install . pytest pandas
 
     - name: Run tests
-      run: |
-        pytest tests/test_mainfunctions.py
-        pytest tests/test_cli.py
+      run: python -m pytest tests
 
   publish:
-    name: Build and publish to PyPI
-    if: github.event_name == 'release'
+    name: Publish (PyPI, GitHub release, Docker)
+    needs: test
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
-
+    concurrency:
+      group: publish-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: write   # create the GitHub release and its tag
+      packages: write   # push the image to ghcr.io
+      id-token: write   # sign the images (cosign)
     env:
-      TWINE_USERNAME: __token__
-      TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
+      PUBLISH: ${{ github.event_name == 'push' }}   # false for pull requests: build and check only
+      DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
 
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v3
+      uses: actions/checkout@v4
 
-    - name: Set up Python
-      uses: actions/setup-python@v4
-      with:
-        python-version: '3.X'
-
-    - name: Install build dependencies
+    - name: Check whether this version is new
+      id: version
+      env:
+        GH_TOKEN: ${{ github.token }}
       run: |
-        python -m pip install --upgrade pip
-        pip install build twine
+        version=$(sed -n 's/^version = "\(.*\)"/\1/p' fast2q/config.py)
+        if curl -sf -o /dev/null "https://pypi.org/pypi/fast2q/$version/json"; then pypi_new=false; else pypi_new=true; fi
+        if gh release view "v$version" > /dev/null 2>&1; then release_new=false; else release_new=true; fi
+        if [ "$pypi_new" = true ] || [ "$release_new" = true ]; then new=true; else new=false; fi
+        # Docker images are published only together with a new version
+        if [ "$PUBLISH" = true ] && [ "$new" = true ]; then docker_push=true; else docker_push=false; fi
+        echo "docker_push=$docker_push" >> "$GITHUB_OUTPUT"
+        echo "Version $version - new on PyPI: $pypi_new; new GitHub release: $release_new; Docker push: $docker_push"
+        {
+          echo "version=$version"
+          echo "pypi_new=$pypi_new"
+          echo "release_new=$release_new"
+          echo "new=$new"
+        } >> "$GITHUB_OUTPUT"
 
-    - name: Build the package
-      run: python -m build
+    # ---- PyPI ----
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.x'
+
+    - name: Build and check the package
+      run: |
+        python -m pip install --upgrade pip build twine
+        python -m build
+        twine check --strict dist/*
 
     - name: Publish to PyPI
+      if: env.PUBLISH == 'true' && steps.version.outputs.pypi_new == 'true'
+      env:
+        TWINE_USERNAME: __token__
+        TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
       run: twine upload dist/*
+
+    # ---- GitHub release ----
+    - name: Create the GitHub release
+      if: env.PUBLISH == 'true' && steps.version.outputs.release_new == 'true'
+      env:
+        GH_TOKEN: ${{ github.token }}
+        VERSION: ${{ steps.version.outputs.version }}
+      run: |
+        # Release notes: the "## <version>" section of CHANGELOG.md (GitHub's own summary if there is none)
+        awk -v heading="## $VERSION" '$0 == heading {found = 1; next} found && /^## / {exit} found' CHANGELOG.md > notes.md || true
+        if [ -s notes.md ]; then notes=(--notes-file notes.md); else notes=(--generate-notes); fi
+        gh release create "v$VERSION" --target "$GITHUB_SHA" --title "2FAST2Q $VERSION" "${notes[@]}"
+
+    # ---- Docker (pull requests: build only; main: build and push, only with a new version) ----
+    - name: Install cosign
+      if: steps.version.outputs.docker_push == 'true'
+      uses: sigstore/cosign-installer@v3.3.0
+      with:
+        cosign-release: 'v2.2.2'
+
+    - name: Set up Docker Buildx
+      if: github.event_name == 'pull_request' || steps.version.outputs.docker_push == 'true'
+      uses: docker/setup-buildx-action@f95db51fddba0c2d1ec667646a06c2ce06100226 # v3.0.0
+
+    - name: Log into ghcr.io
+      if: steps.version.outputs.docker_push == 'true'
+      uses: docker/login-action@343f7c4344506bcbf9b4de18042ae17996df046d # v3.0.0
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
+    - name: Log into Docker Hub
+      if: steps.version.outputs.docker_push == 'true' && env.DOCKER_USERNAME != ''
+      uses: docker/login-action@343f7c4344506bcbf9b4de18042ae17996df046d # v3.0.0
+      with:
+        username: ${{ env.DOCKER_USERNAME }}
+        password: ${{ secrets.DOCKER_PASSWORD }}
+
+    - name: Docker image names and tags
+      if: github.event_name == 'pull_request' || steps.version.outputs.docker_push == 'true'
+      id: meta
+      uses: docker/metadata-action@96383f45573cb7f253c731d3b3ab81c87ef81934 # v5.0.0
+      with:
+        # ghcr.io always; Docker Hub (<username>/2fast2q) only when its secrets are set
+        images: |
+          ghcr.io/${{ github.repository }}
+          name=docker.io/${{ env.DOCKER_USERNAME || 'unset' }}/2fast2q,enable=${{ env.DOCKER_USERNAME != '' }}
+        # X.Y.Z and latest for a new version (the README refers to these); pr-N for pull-request builds (never pushed)
+        tags: |
+          type=ref,event=pr
+          type=raw,value=${{ steps.version.outputs.version }},enable=${{ steps.version.outputs.docker_push == 'true' }}
+          type=raw,value=latest,enable=${{ steps.version.outputs.docker_push == 'true' }}
+        flavor: |
+          latest=false
+
+    - name: Build and push the Docker image
+      if: github.event_name == 'pull_request' || steps.version.outputs.docker_push == 'true'
+      id: build-and-push
+      uses: docker/build-push-action@0565240e2d4ab88bba5387d719585280857ece09 # v5.0.0
+      with:
+        context: .
+        push: ${{ steps.version.outputs.docker_push == 'true' }}
+        tags: ${{ steps.meta.outputs.tags }}
+        labels: ${{ steps.meta.outputs.labels }}
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
+
+    - name: Sign the published Docker images
+      if: steps.version.outputs.docker_push == 'true'
+      env:
+        TAGS: ${{ steps.meta.outputs.tags }}
+        DIGEST: ${{ steps.build-and-push.outputs.digest }}
+      run: echo "${TAGS}" | xargs -I {} cosign sign --yes {}@${DIGEST}
+
+    # ---- Ask the veeninglab fork to update (needs the VEENINGLAB_PR_TOKEN secret) ----
+    - name: Open the update pull request on veeninglab/2FAST2Q
+      if: steps.version.outputs.docker_push == 'true'
+      env:
+        GH_TOKEN: ${{ secrets.VEENINGLAB_PR_TOKEN }}
+        FORK: veeninglab/2FAST2Q
+        VERSION: ${{ steps.version.outputs.version }}
+      run: |
+        if [ -z "$GH_TOKEN" ]; then
+          echo "::notice::VEENINGLAB_PR_TOKEN is not set, so no pull request was opened on $FORK."
+          exit 0
+        fi
+        title="Update to 2FAST2Q $VERSION"
+        {
+          echo "Updates this fork to [2FAST2Q $VERSION](https://github.com/$GITHUB_REPOSITORY/releases/tag/v$VERSION)."
+          echo
+          cat notes.md 2>/dev/null || true
+        } > pr_body.md
+        # An update pull request that is still open already contains the new commits: just retitle it
+        open=$(gh pr list --repo "$FORK" --state open --json number,headRefName,headRepositoryOwner \
+          --jq ".[] | select(.headRefName == \"main\" and .headRepositoryOwner.login == \"$GITHUB_REPOSITORY_OWNER\") | .number")
+        if [ -n "$open" ]; then
+          gh pr edit "$open" --repo "$FORK" --title "$title" --body-file pr_body.md
+        else
+          gh pr create --repo "$FORK" --base main --head "$GITHUB_REPOSITORY_OWNER:main" --title "$title" --body-file pr_body.md
+        fi
